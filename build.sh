@@ -9,12 +9,12 @@ stage_root="$(mktemp -d "$output_dir/.underpass-build.XXXXXX")"
 trap 'rm -rf "$stage_root"' EXIT
 app_dir="$stage_root/暗渡.app"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Helpers" "$app_dir/Contents/Resources" "$build_cache"
-common=("$project_dir"/Sources/Channels/*.swift "$project_dir/Sources/Runtime/RuntimeIO.swift" "$project_dir/Sources/Runtime/EngineConfiguration.swift")
+common=("$project_dir"/Sources/Channels/*.swift "$project_dir/Sources/Runtime/RuntimeIO.swift" "$project_dir/Sources/Runtime/EngineConfiguration.swift" "$project_dir/Sources/Runtime/SessionProtocol.swift")
 swiftc -disable-sandbox -O -target arm64-apple-macosx13.0 -module-cache-path "$build_cache" \
   "${common[@]}" "$project_dir/Sources/Runtime/ProxyRestoration.swift" "$project_dir/Sources/Runtime/UnderpassHelper.swift" \
   -framework SystemConfiguration -o "$app_dir/Contents/Helpers/underpass-helper"
 swiftc -disable-sandbox -O -target arm64-apple-macosx13.0 -module-cache-path "$build_cache" \
-  "${common[@]}" "$project_dir/Sources/Runtime/EngineClient.swift" "$project_dir/Sources/Runtime/RuleTransaction.swift" "$project_dir/Sources/Runtime/SessionController.swift" "$project_dir"/Sources/App/*.swift \
+  "${common[@]}" "$project_dir/Sources/Runtime/EngineClient.swift" "$project_dir/Sources/Runtime/RuleTransaction.swift" "$project_dir/Sources/Runtime/RecoveryPolicy.swift" "$project_dir/Sources/Runtime/SessionController.swift" "$project_dir"/Sources/App/*.swift \
   -framework SwiftUI -framework AppKit -framework SystemConfiguration -o "$app_dir/Contents/MacOS/Underpass"
 v2rayn_data_dir="${HOME}/Library/Application Support/v2rayN"
 cp "$v2rayn_data_dir/bin/sing_box/sing-box" "$app_dir/Contents/Helpers/sing-box"

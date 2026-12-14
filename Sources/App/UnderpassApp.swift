@@ -9,8 +9,8 @@ import AppKit
         if !pendingURLs.isEmpty { model.importFiles(pendingURLs); pendingURLs = [] }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.runtime.hasSession || model.busy else { return .terminateNow }
-        Task { @MainActor in await model.runtime.quit(); sender.reply(toApplicationShouldTerminate: true) }
+        guard let model, model.runtime.hasSession || model.busy || !model.recovery.desiredIDs.isEmpty else { return .terminateNow }
+        Task { @MainActor in await model.quit(); sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
     func application(_ sender: NSApplication, open urls: [URL]) { if let model { model.importFiles(urls) } else { pendingURLs.append(contentsOf: urls) } }
@@ -26,11 +26,11 @@ import AppKit
         .commands {
             ChannelSearchCommands()
             CommandGroup(after: .appInfo) {
-                Button("打开 v2rayN") { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/v2rayN.app")) }
+                Button("打开 v2rayN") { model.openV2ray() }
                 Button("恢复默认通道…") { model.restoreDefaults() }.disabled(model.busy)
                 Button("恢复残留设置…") { model.recover() }.disabled(model.busy)
                 Divider()
-                Button("关闭全部通道") { Task { await model.runtime.quit() } }.disabled(model.busy || model.runtime.active.isEmpty)
+                Button("关闭全部通道") { model.closeAll() }.disabled(model.recovery.desiredIDs.isEmpty)
             }
         }
     }

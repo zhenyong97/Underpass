@@ -69,7 +69,7 @@ struct ChannelDetailView: View {
                     Spacer()
                     Text(model.testingID == item.id ? "测试中" : model.testResults[item.id] == nil ? "未测试" : "上次测试").foregroundStyle(.secondary)
                 }
-                Text(model.testResults[item.id] ?? (model.isOn(item.id) ? "通过上方按钮检查 HTTPS 端点是否可达。" : "开启左侧通道后可测试连通性。"))
+                Text(model.testResults[item.id] ?? (model.isOn(item.id) ? "通过上方按钮检查 HTTPS 端点是否可达。" : "内核与规则确认后可测试连通性。"))
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             Divider()
@@ -85,7 +85,8 @@ struct ChannelDetailView: View {
             }
             Text("仅统计当前通道可归属的连接，不代表累计流量。").font(.caption).foregroundStyle(.secondary)
         }
-        Label(model.isOn(item.id) ? "首次开启后请重开应用或网页，再验证实际播放。" : "关闭表示停止额外接管，流量将沿用原规则。", systemImage: "info.circle")
+        Label(model.isOn(item.id) ? "首次开启后请重开应用或网页，再验证实际播放。" :
+              model.recovery.desiredIDs.contains(item.id) ? "选择已保留。关闭左侧开关可取消恢复。" : "关闭表示停止额外接管，流量将沿用原规则。", systemImage: "info.circle")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
     @ViewBuilder private func connections(_ item: InstalledChannel) -> some View {
@@ -97,7 +98,7 @@ struct ChannelDetailView: View {
         }
         if hits.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text(model.isOn(item.id) ? "暂未捕获此通道的新连接" : "通道尚未开启").font(.headline)
+                Text(model.isOn(item.id) ? "暂未捕获此通道的新连接" : model.state(item.id)).font(.headline)
                 Text(model.isOn(item.id) ? "打开服务后在这里查看。加密 DNS、已有连接或缺少进程元数据，可能导致连接无法归属。" : "使用左侧开关开启后，再打开对应服务。").font(.callout).foregroundStyle(.secondary)
             }
         } else {

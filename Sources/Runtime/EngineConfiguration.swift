@@ -12,6 +12,7 @@ struct SessionPlan {
     let fingerprint: String
     let protocolName: String
     let initialRevision: String
+    var relayPassword: String = UUID().uuidString
 }
 struct RuleRevision {
     var token: String
@@ -43,7 +44,10 @@ struct RuleRevision {
 enum EngineConfiguration {
     // Preserve supported original proxy paths rather than silently forcing unrelated sites to the node.
     static func fallback(v2Port: Int) throws -> String {
-        try fallback(settings: SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:], v2Port: v2Port)
+        guard let current = SCDynamicStoreCopyProxies(nil) as? [String: Any] else {
+            throw UnderpassError.message("无法确认当前系统代理，请检查后重试。")
+        }
+        return try fallback(settings: current, v2Port: v2Port)
     }
     static func fallback(settings: [String: Any], v2Port: Int) throws -> String {
         if (settings["ProxyAutoConfigEnable"] as? Int == 1) || (settings["ProxyAutoDiscoveryEnable"] as? Int == 1) {
@@ -59,7 +63,10 @@ enum EngineConfiguration {
         return active ? "existing-v2rayn" : "direct"
     }
     static func sourceInfo(_ source: URL = RuntimeIO.sourceConfig) throws -> (String, Int) {
-        let original = try RuntimeIO.object(source)
+        try sourceInfo(data: Data(contentsOf: source))
+    }
+    static func sourceInfo(data: Data) throws -> (String, Int) {
+        let original = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         guard let inbounds = original["inbounds"] as? [[String: Any]],
               let port = inbounds.first(where: { ["mixed", "socks"].contains($0["protocol"] as? String ?? "") })?["port"] as? Int,
               (1025...65535).contains(port),
@@ -70,16 +77,20 @@ enum EngineConfiguration {
         }
         return (proto.uppercased(), port)
     }
-    static func makePlan(source: URL = RuntimeIO.sourceConfig, base: URL, relayPort: Int, mixedPort: Int, apiPort: Int, dns: String, packages: [ChannelPackage], fallback: String = "existing-v2rayn", pid: Int32 = getpid()) throws -> SessionPlan {
-        let data = try Data(contentsOf: source), info = try sourceInfo(source)
+    static func makePlan(source: URL = RuntimeIO.sourceConfig, base: URL, relayPort: Int, mixedPort: Int, apiPort: Int, dns: String, packages: [ChannelPackage], fallback: String = "existing-v2rayn", pid: Int32 = getpid(), reusing previous: SessionPlan? = nil) throws -> SessionPlan {
+        let data = try Data(contentsOf: source), info = try sourceInfo(data: data)
         guard let original = try JSONSerialization.jsonObject(with: data) as? [String: Any], let outputs = original["outbounds"] as? [[String: Any]] else { throw UnderpassError.message("节点配置无效。") }
         guard Set([relayPort, mixedPort, apiPort]).count == 3, [relayPort, mixedPort, apiPort].allSatisfy({ (1025...65535).contains($0) }), ["existing-v2rayn", "direct"].contains(fallback) else { throw UnderpassError.message("会话端口或回退路径无效。") }
+        if let previous {
+            guard previous.relayPort == relayPort, previous.mixedPort == mixedPort, previous.apiPort == apiPort else {
+                throw UnderpassError.message("复用助手时不能变更会话端口。")
+            }
+        }
         for p in packages { try p.validate() }
-        let id = UUID(), session = base.appendingPathComponent(id.uuidString, isDirectory: true)
+        let id = previous?.id ?? UUID(), session = previous?.directory ?? base.appendingPathComponent(id.uuidString, isDirectory: true)
         try RuntimeIO.fm.createDirectory(at: session, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
-            let user = "underpass", password = UUID().uuidString, secret = UUID().uuidString + UUID().uuidString
-            guard let interface = (83...199).map({ "utun\($0)" }).first(where: { name in name.withCString { if_nametoindex($0) == 0 } }) else { throw UnderpassError.message("没有可用的 TUN 网卡。") }
+            let user = "underpass", password = previous?.relayPassword ?? UUID().uuidString, secret = previous?.secret ?? (UUID().uuidString + UUID().uuidString)
             let xray: [String: Any] = [
                 "log": ["loglevel": "warning"], "dns": ["servers": ["localhost"]],
                 "inbounds": [["listen": "127.0.0.1", "port": relayPort, "protocol": "socks", "tag": "underpass-only", "settings": ["auth": "password", "accounts": [["user": user, "pass": password]], "udp": true]]],
@@ -88,45 +99,54 @@ enum EngineConfiguration {
             ]
             let revision = try RuleRevision.make(packages)
             try revision.write(to: session)
-            let sb: [String: Any] = [
-                "log": ["level": "info", "timestamp": true],
-                "dns": ["servers": [
-                    ["type": "udp", "tag": "original-dns", "server": dns],
-                    ["type": "https", "tag": "node-dns", "server": "1.12.12.12", "server_port": 443, "path": "/dns-query", "tls": ["enabled": true, "server_name": "doh.pub"], "detour": "selected-node"]
-                ], "rules": [
-                    ["type": "logical", "mode": "and", "rules": [["domain_suffix": ["route.underpass.invalid"]], ["rule_set": ["active-route"]]], "action": "predefined", "rcode": "NOERROR"],
-                    ["type": "logical", "mode": "and", "rules": [["domain_suffix": ["dns.underpass.invalid"]], ["rule_set": ["active-dns"]]], "action": "predefined", "rcode": "NOERROR"],
-                    ["domain_suffix": ["underpass.invalid"], "action": "predefined", "rcode": "NXDOMAIN"],
-                    ["rule_set": ["active-dns"], "server": "node-dns"]
-                ], "final": "original-dns", "strategy": "prefer_ipv4", "independent_cache": true, "reverse_mapping": true],
-                "inbounds": [
-                    ["type": "tun", "tag": "underpass-tun", "interface_name": interface, "address": ["172.30.83.1/30", "fd83:6d75:7369::1/126"], "mtu": 1500, "auto_route": true, "strict_route": false, "stack": "system"],
-                    ["type": "mixed", "tag": "system-proxy", "listen": "127.0.0.1", "listen_port": mixedPort]
-                ],
-                "outbounds": [
-                    ["type": "socks", "tag": "selected-node", "server": "127.0.0.1", "server_port": relayPort, "version": "5", "username": user, "password": password],
-                    ["type": "socks", "tag": "existing-v2rayn", "server": "127.0.0.1", "server_port": info.1, "version": "5"],
-                    ["type": "direct", "tag": "direct"]
-                ],
-                "route": ["auto_detect_interface": true, "default_domain_resolver": "original-dns", "rules": [
-                    ["process_name": ["xray", "sing-box", "underpass-helper"], "action": "route", "outbound": "direct"],
-                    ["action": "sniff", "timeout": "300ms"],
-                    ["protocol": "dns", "action": "hijack-dns"], ["port": 53, "action": "hijack-dns"],
-                    ["rule_set": ["active-route"], "action": "route", "outbound": "selected-node"],
-                    ["ip_is_private": true, "action": "route", "outbound": "direct"],
-                    ["inbound": ["system-proxy"], "action": "route", "outbound": fallback]
-                ], "final": "direct", "rule_set": [
-                    ["type": "local", "tag": "active-route", "format": "source", "path": session.appendingPathComponent("active-route.json").path],
-                    ["type": "local", "tag": "active-dns", "format": "source", "path": session.appendingPathComponent("active-dns.json").path]
-                ]],
-                "experimental": ["clash_api": ["external_controller": "127.0.0.1:\(apiPort)", "secret": secret, "default_mode": "rule"]]
-            ]
+            let sb = try singBox(session: session, relayPort: relayPort, mixedPort: mixedPort, apiPort: apiPort, nodePort: info.1,
+                                 dns: dns, fallback: fallback, password: password, secret: secret)
             try RuntimeIO.jsonWrite(xray, to: session.appendingPathComponent("xray.json"))
             try RuntimeIO.jsonWrite(sb, to: session.appendingPathComponent("sing-box.json"))
-            try RuntimeIO.jsonWrite(["parentPID": pid, "ownerUID": getuid(), "mixedPort": mixedPort, "relayPort": relayPort, "apiPort": apiPort, "sourceHash": RuntimeIO.hash(data), "sourcePath": source.path, "fallback": fallback, "existingPort": info.1, "sessionID": id.uuidString, "created": Date().timeIntervalSince1970], to: session.appendingPathComponent("session.json"))
-            for name in ["heartbeat", "helper.log", "xray.log", "sing-box.log", "status.json", "original-proxy.json", "dns-flushed"] { try RuntimeIO.secureWrite(Data(), to: session.appendingPathComponent(name)) }
-            return SessionPlan(id: id, directory: session, relayPort: relayPort, mixedPort: mixedPort, apiPort: apiPort, secret: secret, fingerprint: RuntimeIO.hash(data), protocolName: info.0, initialRevision: revision.token)
-        } catch { try? RuntimeIO.fm.removeItem(at: session); throw error }
+            if previous == nil {
+                try RuntimeIO.jsonWrite(["parentPID": pid, "ownerUID": getuid(), "mixedPort": mixedPort, "relayPort": relayPort, "apiPort": apiPort, "sourceHash": RuntimeIO.hash(data), "sourcePath": source.path, "fallback": fallback, "existingPort": info.1, "sessionID": id.uuidString, "created": Date().timeIntervalSince1970], to: session.appendingPathComponent("session.json"))
+                for name in ["heartbeat", "helper.log", "xray.log", "sing-box.log", "status.json", "original-proxy.json", "dns-flushed"] { try RuntimeIO.secureWrite(Data(), to: session.appendingPathComponent(name)) }
+            }
+            return SessionPlan(id: id, directory: session, relayPort: relayPort, mixedPort: mixedPort, apiPort: apiPort, secret: secret, fingerprint: RuntimeIO.hash(data), protocolName: info.0, initialRevision: revision.token, relayPassword: password)
+        } catch { if previous == nil { try? RuntimeIO.fm.removeItem(at: session) }; throw error }
+    }
+    static func singBox(session: URL, relayPort: Int, mixedPort: Int, apiPort: Int, nodePort: Int,
+                    dns: String, fallback: String, password: String, secret: String) throws -> [String: Any] {
+        let user = "underpass"
+        guard let interface = (83...199).map({ "utun\($0)" }).first(where: { name in name.withCString { if_nametoindex($0) == 0 } }) else { throw UnderpassError.message("没有可用的 TUN 网卡。") }
+        return [
+            "log": ["level": "info", "timestamp": true],
+            "dns": ["servers": [
+                ["type": "udp", "tag": "original-dns", "server": dns],
+                ["type": "https", "tag": "node-dns", "server": "1.12.12.12", "server_port": 443, "path": "/dns-query", "tls": ["enabled": true, "server_name": "doh.pub"], "detour": "selected-node"]
+            ], "rules": [
+                ["type": "logical", "mode": "and", "rules": [["domain_suffix": ["route.underpass.invalid"]], ["rule_set": ["active-route"]]], "action": "predefined", "rcode": "NOERROR"],
+                ["type": "logical", "mode": "and", "rules": [["domain_suffix": ["dns.underpass.invalid"]], ["rule_set": ["active-dns"]]], "action": "predefined", "rcode": "NOERROR"],
+                ["domain_suffix": ["underpass.invalid"], "action": "predefined", "rcode": "NXDOMAIN"],
+                ["rule_set": ["active-dns"], "server": "node-dns"]
+            ], "final": "original-dns", "strategy": "prefer_ipv4", "reverse_mapping": true],
+            "inbounds": [
+                ["type": "tun", "tag": "underpass-tun", "interface_name": interface, "address": ["172.30.83.1/30", "fd83:6d75:7369::1/126"], "mtu": 1500, "auto_route": true, "strict_route": false, "stack": "system"],
+                ["type": "mixed", "tag": "system-proxy", "listen": "127.0.0.1", "listen_port": mixedPort]
+            ],
+            "outbounds": [
+                ["type": "socks", "tag": "selected-node", "server": "127.0.0.1", "server_port": relayPort, "version": "5", "username": user, "password": password],
+                ["type": "socks", "tag": "existing-v2rayn", "server": "127.0.0.1", "server_port": nodePort, "version": "5"],
+                ["type": "direct", "tag": "direct"]
+            ],
+            "route": ["auto_detect_interface": true, "default_domain_resolver": "original-dns", "rules": [
+                ["process_name": ["xray", "sing-box", "underpass-helper"], "action": "route", "outbound": "direct"],
+                ["action": "sniff", "timeout": "300ms"],
+                ["protocol": "dns", "action": "hijack-dns"], ["port": 53, "action": "hijack-dns"],
+                ["rule_set": ["active-route"], "action": "route", "outbound": "selected-node"],
+                ["ip_is_private": true, "action": "route", "outbound": "direct"],
+                ["inbound": ["system-proxy"], "action": "route", "outbound": fallback]
+            ], "final": "direct", "rule_set": [
+                ["type": "local", "tag": "active-route", "format": "source", "path": session.appendingPathComponent("active-route.json").path],
+                ["type": "local", "tag": "active-dns", "format": "source", "path": session.appendingPathComponent("active-dns.json").path]
+            ]],
+            "experimental": ["clash_api": ["external_controller": "127.0.0.1:\(apiPort)", "secret": secret, "default_mode": "rule"]]
+        ]
     }
     static func validate(_ plan: SessionPlan, binaries: URL) throws {
         let x = try RuntimeIO.run(binaries.appendingPathComponent("xray"), ["run", "-test", "-c", plan.directory.appendingPathComponent("xray.json").path])

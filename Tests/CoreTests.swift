@@ -13,7 +13,8 @@ final class FakeRuntime: RuleRuntime {
     static func rejects(_ message: String, _ action: () throws -> Void) throws { var rejected = false; do { try action() } catch { rejected = true }; try expect(rejected, message) }
     static func main() async throws {
         let project = URL(fileURLWithPath: CommandLine.arguments[1])
-        let binaries = project.appendingPathComponent("outputs/暗渡.app/Contents/Helpers")
+        let app = ProcessInfo.processInfo.environment["UNDERPASS_APP"].map { URL(fileURLWithPath: $0) } ?? project.appendingPathComponent("outputs/暗渡.app")
+        let binaries = app.appendingPathComponent("Contents/Helpers")
         let root = project.appendingPathComponent(".build/test-" + UUID().uuidString)
         try RuntimeIO.fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? RuntimeIO.fm.removeItem(at: root) }
@@ -134,6 +135,10 @@ final class FakeRuntime: RuleRuntime {
                 let r = try RuleRevision.make(packs); try r.write(to: d); try Data(r.token.utf8).write(to: d.appendingPathComponent("token"))
             }
             try RuleRevision.make([qq,bili]).write(to: dest)
+        }
+        if !CommandLine.arguments.contains("--emit-fixture") {
+            try recoveryTests(catalog: catalog, source: source, root: root, binaries: binaries)
+            try await sessionTests(packages: [qq, bili], source: source, root: root, project: project)
         }
         if CommandLine.arguments.contains("--real-config") {
             let original = try Data(contentsOf: RuntimeIO.sourceConfig)

@@ -35,10 +35,18 @@ struct UnderpassView: View {
     @State private var detailTab: ChannelDetailTab = .overview
     @State private var showingMessage = false
     @FocusState private var searchFocused: Bool
-    private var activeIDs: Set<String> { Set(model.runtime.active.map(\.id)) }
+    private var activeIDs: Set<String> { model.recovery.desiredIDs }
     private var visibleChannels: [InstalledChannel] { ChannelBrowser.visible(model.catalog.channels, query: query, filter: filter, activeIDs: activeIDs) }
-    private var message: String? { model.error ?? model.runtime.failure ?? model.notice }
-    private var isError: Bool { model.error != nil || model.runtime.failure != nil }
+    private var reminder: RecoveryReminder? {
+        model.preferences.reminders && model.dismissedReminder != model.recovery.reminder ? model.recovery.reminder : nil
+    }
+    private var message: String? {
+        if let issue = model.error ?? model.runtime.failure ?? model.recovery.failure { return issue }
+        if reminder == .launch { return "v2rayN 未运行。打开后会自动恢复所选通道。" }
+        if reminder == .unavailable { return "节点仍未就绪。请检查 v2rayN 配置和端口，暗渡会继续等待。" }
+        return model.notice
+    }
+    private var isError: Bool { model.error != nil || model.runtime.failure != nil || model.recovery.failure != nil }
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -75,21 +83,30 @@ struct UnderpassView: View {
                 .buttonStyle(.borderless).help("重新检测当前节点").accessibilityLabel("重新检测当前节点")
             Spacer(minLength: 12)
             if model.busy { ProgressView().controlSize(.small).accessibilityLabel("正在应用通道") }
-            Label(model.busy ? "应用中" : model.runtime.active.isEmpty ? "待开启" : "内核已就绪", systemImage: model.runtime.active.isEmpty ? "circle" : "checkmark.circle.fill")
-                .foregroundStyle(model.runtime.active.isEmpty ? Color.secondary : Color.jade).lineLimit(1)
+            Label(model.applying ? "应用中" : model.recovery.phase.rawValue, systemImage: model.recovery.phase == .confirmed ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(model.recovery.phase == .confirmed ? Color.jade : Color.secondary).lineLimit(1)
             Divider().frame(height: 18).padding(.horizontal, 2)
             Button { importing = true } label: { Label("导入", systemImage: "plus") }
                 .controlSize(.regular).disabled(model.busy).keyboardShortcut("i", modifiers: [.command, .shift]).help("导入 .channel.json 通道包（⇧⌘I）")
             Menu {
-                Button("恢复默认通道…") { model.restoreDefaults() }
-                Button("撤销上次移除") { model.undoRemoval() }.disabled(model.catalog.lastRemoval == nil)
+                Button("关闭全部通道") { model.closeAll() }.disabled(activeIDs.isEmpty)
+                Button("打开 v2rayN") { model.openV2ray() }
+                Menu("智能恢复") {
+                    Toggle("切换网络后恢复", isOn: $model.preferences.network)
+                    Toggle("唤醒后恢复", isOn: $model.preferences.wake)
+                    Toggle("跟随 v2rayN 节点", isOn: $model.preferences.node)
+                    Toggle("提醒 v2rayN 未运行或未就绪", isOn: $model.preferences.reminders)
+                }.disabled(model.previewMode)
+                Divider()
+                Button("恢复默认通道…") { model.restoreDefaults() }.disabled(model.busy)
+                Button("撤销上次移除") { model.undoRemoval() }.disabled(model.busy || model.catalog.lastRemoval == nil)
                 Divider()
                 Picker("外观", selection: $model.appearance) { Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark") }
                 Divider()
-                Button("恢复残留设置…") { model.recover() }.disabled(model.previewMode)
+                Button("恢复残留设置…") { model.recover() }.disabled(model.previewMode || model.busy || model.runtime.hasSession)
             } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(model.busy)
-                .accessibilityLabel("通道管理与外观").help("通道管理与外观")
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("通道管理、智能恢复与外观").help("通道管理、智能恢复与外观")
         }.font(.callout).padding(.horizontal, 16).padding(.vertical, 12)
     }
     private var sidebar: some View {
@@ -110,13 +127,13 @@ struct UnderpassView: View {
                 }
                 Picker("显示通道", selection: $filter) {
                     Text("全部").tag(ChannelFilter.all)
-                    Text("已开启 \(model.runtime.active.count)").tag(ChannelFilter.enabled)
+                    Text("已选择 \(activeIDs.count)").tag(ChannelFilter.enabled)
                 }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("筛选通道")
             }.padding(14)
             if visibleChannels.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: model.catalog.channels.isEmpty ? "square.stack.3d.up" : "magnifyingglass").font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text(model.catalog.channels.isEmpty ? "还没有通道" : filter == .enabled && query.isEmpty ? "暂无已开启通道" : "没有匹配的通道").font(.headline)
+                    Text(model.catalog.channels.isEmpty ? "还没有通道" : filter == .enabled && query.isEmpty ? "暂无已选择通道" : "没有匹配的通道").font(.headline)
                     if model.catalog.channels.isEmpty { Text("导入通道包，或将文件拖到这里。").foregroundStyle(.secondary).multilineTextAlignment(.center) }
                     else { Button("显示全部通道") { query = ""; filter = .all }.buttonStyle(.link) }
                 }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -165,9 +182,9 @@ struct UnderpassView: View {
                 Text(item.local.name).font(.body.weight(.medium)).lineLimit(1).help(item.local.name)
                 Text(model.state(item.id)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Toggle(item.local.name, isOn: Binding(get: { model.isOn(item.id) }, set: { model.toggle(item.id, to: $0) }))
+            Toggle(item.local.name, isOn: Binding(get: { activeIDs.contains(item.id) }, set: { model.toggle(item.id, to: $0) }))
                 .toggleStyle(.switch).labelsHidden().controlSize(.mini)
-                .disabled(model.busy || (!model.nodeReady && !model.isOn(item.id)))
+                .disabled(model.previewMode || (model.busy && !activeIDs.contains(item.id)))
                 .accessibilityLabel("\(item.local.name)通道").help("关闭后停止额外接管，恢复原规则")
             ChannelActionsMenu(model: model, item: item, showConfiguration: { model.selectedID = item.id; detailTab = .configuration }, remove: { removal = item })
         }.frame(minHeight: 48).contentShape(Rectangle()).accessibilityElement(children: .contain)
@@ -176,17 +193,25 @@ struct UnderpassView: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: isError ? "exclamationmark.triangle" : "info.circle").foregroundStyle(isError ? Color.red : Color.secondary).accessibilityHidden(true)
             Text(text).font(.callout).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-            if model.catalog.lastRemoval != nil { Button("撤销移除") { model.undoRemoval() }.disabled(model.busy) }
+            if !isError, let reminder {
+                if reminder == .launch { Button("打开 v2rayN") { model.openV2ray() } }
+                Button("稍后处理") { model.dismissReminder() }.buttonStyle(.link)
+            } else if model.runtime.cleanupUnconfirmed {
+                Button("恢复残留设置…") { model.recover() }.disabled(model.runtime.hasSession || model.busy)
+            } else if model.recovery.phase == .paused {
+                Button("重试") { model.retry() }.disabled(model.busy || model.runtime.hasSession)
+            } else if model.catalog.lastRemoval != nil { Button("撤销移除") { model.undoRemoval() }.disabled(model.busy) }
             Button("详情") { showingMessage = true }.buttonStyle(.link)
                 .popover(isPresented: $showingMessage) { ScrollView { Text(text).textSelection(.enabled).padding(18).frame(maxWidth: .infinity, alignment: .leading) }.frame(width: 420, height: 200) }
-            if !isError { Button { model.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).accessibilityLabel("关闭提示") }
+            if !isError && reminder == nil { Button { model.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).accessibilityLabel("关闭提示") }
         }.padding(.horizontal, 16).padding(.vertical, 10)
             .background(isError ? Color.red.opacity(0.06) : Color.primary.opacity(0.035))
     }
     private var footer: some View {
         HStack(spacing: 12) {
-            Text("\(model.runtime.active.count) 个已开启 · \(model.catalog.channels.count) 个已安装").monospacedDigit()
+            Text("\(model.recovery.phase == .confirmed ? model.runtime.active.count : 0) 个已确认 · \(activeIDs.count) 个已选择").monospacedDigit()
             Spacer()
+            if !activeIDs.isEmpty { Button("关闭全部") { model.closeAll() }.buttonStyle(.link) }
             Text("其他流量沿用原规则").help("全部关闭后恢复原系统代理；关闭单项不保证直连。")
             Button("本地日志") { model.logs() }.buttonStyle(.link)
         }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 10)
@@ -203,12 +228,12 @@ struct ChannelActionsMenu: View {
             Button("导出通道…") { model.export(item) }
             if item.local.entry != nil { Button("打开\(item.local.name)") { model.open(item) } }
             Divider()
-            Button("上移") { model.move(item.id, by: -1) }.disabled(item.id == model.catalog.channels.first?.id)
-            Button("下移") { model.move(item.id, by: 1) }.disabled(item.id == model.catalog.channels.last?.id)
+            Button("上移") { model.move(item.id, by: -1) }.disabled(model.busy || item.id == model.catalog.channels.first?.id)
+            Button("下移") { model.move(item.id, by: 1) }.disabled(model.busy || item.id == model.catalog.channels.last?.id)
             Divider()
             Button("移除通道…", role: .destructive) { remove() }
         } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(model.busy)
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(model.applying)
             .accessibilityLabel("\(item.local.name)更多操作").help("查看配置、导出、排序或移除通道")
     }
 }

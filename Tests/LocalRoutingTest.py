@@ -5,7 +5,7 @@ connection closing and an unchanged other-service connection. Not a playback tes
 import http.client, json, os, pathlib, socket, ssl, struct, subprocess, tempfile, threading, time
 
 PROJECT = pathlib.Path(__file__).resolve().parents[1]
-CORE = PROJECT / 'outputs/暗渡.app/Contents/Helpers/sing-box'
+CORE = pathlib.Path(os.environ.get('UNDERPASS_APP', PROJECT / 'outputs/暗渡.app')) / 'Contents/Helpers/sing-box'
 PROBE = PROJECT / '.build/engine-probe'
 checks = 0
 

@@ -6,8 +6,8 @@ mkdir -p "$preview_root" "$project_dir/.build/module-cache"
 app_sources=("$project_dir"/Sources/App/*.swift)
 app_sources=("${(@)app_sources:#*/UnderpassApp.swift}")
 swiftc -disable-sandbox -Onone -target arm64-apple-macosx13.0 -module-cache-path "$project_dir/.build/module-cache" \
-  "$project_dir"/Sources/Channels/*.swift "$project_dir/Sources/Runtime/RuntimeIO.swift" "$project_dir/Sources/Runtime/EngineConfiguration.swift" \
-  "$project_dir/Sources/Runtime/EngineClient.swift" "$project_dir/Sources/Runtime/RuleTransaction.swift" "$project_dir/Sources/Runtime/SessionController.swift" \
+  "$project_dir"/Sources/Channels/*.swift "$project_dir/Sources/Runtime/RuntimeIO.swift" "$project_dir/Sources/Runtime/EngineConfiguration.swift" "$project_dir/Sources/Runtime/SessionProtocol.swift" \
+  "$project_dir/Sources/Runtime/EngineClient.swift" "$project_dir/Sources/Runtime/RuleTransaction.swift" "$project_dir/Sources/Runtime/RecoveryPolicy.swift" "$project_dir/Sources/Runtime/SessionController.swift" \
   "${app_sources[@]}" "$project_dir/Tests/LayoutPreviewApp.swift" \
   -framework SwiftUI -framework AppKit -framework SystemConfiguration -o "$preview_root/LayoutPreview"
 python3 - "$project_dir" "$preview_root" <<'PY'

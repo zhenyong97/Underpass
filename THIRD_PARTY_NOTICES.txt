@@ -2,13 +2,13 @@
 
 本地构建包含此 Mac 已安装的 v2rayN 所附带的代理内核：
 
-sing-box 1.13.14
-项目与对应源码：https://github.com/SagerNet/sing-box/tree/v1.13.14
-许可：https://github.com/SagerNet/sing-box/blob/v1.13.14/LICENSE
+sing-box 1.14.4
+项目与对应源码：https://github.com/SagerNet/sing-box/tree/v1.14.4
+许可：https://github.com/SagerNet/sing-box/blob/v1.14.4/LICENSE
 
-Xray 26.7.11
-项目与对应源码：https://github.com/XTLS/Xray-core/tree/v26.7.11
-许可：https://github.com/XTLS/Xray-core/blob/v26.7.11/LICENSE
+Xray 26.11.9
+项目与对应源码：https://github.com/XTLS/Xray-core/tree/v26.11.9
+许可：https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE
 
 v2rayN 项目：https://github.com/2dust/v2rayN
 

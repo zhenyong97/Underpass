@@ -5,7 +5,6 @@ import Combine
 @MainActor final class UnderpassModel: ObservableObject {
     @Published var catalog = ChannelCatalog()
     @Published var node = "等待 v2rayN"
-    @Published var nodeReady = false
     @Published var error: String?
     @Published var notice: String?
     @Published var importPreview: ImportPreview?
@@ -15,7 +14,22 @@ import Combine
     @Published var pending: Set<String> = []
     @Published var testingID: String?
     @Published var testResults: [String: String] = [:]
-    @Published var failedIDs: Set<String> = []
+    @Published var recovery = RecoveryPolicy()
+    @Published var dismissedReminder: RecoveryReminder?
+    @Published var preferences = (UserDefaults.standard.data(forKey: "recoveryPreferences").flatMap { try? JSONDecoder().decode(RecoveryPreferences.self, from: $0) } ?? RecoveryPreferences()) {
+        didSet {
+            guard !previewMode else { return }
+            UserDefaults.standard.set(try? JSONEncoder().encode(preferences), forKey: "recoveryPreferences")
+            if !preferences.reminders { monitor?.clearNotifications() }
+            recovery.probeSoon(); observe()
+        }
+    }
+    var monitor: RecoveryMonitor?
+    var reconciling = false
+    var quitting = false
+    var lastIdleCheck: TimeInterval = -10
+    var interruptions = 0
+    var connectionFailures = 0
     @Published var appearance = UserDefaults.standard.string(forKey: "appearance") ?? "system" {
         didSet { UserDefaults.standard.set(appearance, forKey: "appearance") }
     }
@@ -24,7 +38,6 @@ import Combine
     let previewMode: Bool
     private var defaults: [IncomingChannel] = []
     private var subscriptions: Set<AnyCancellable> = []
-    private var timer: Timer?
     private var storageReady = false
     var busy: Bool { applying || runtime.busy }
     var selected: InstalledChannel? { catalog.channels.first { $0.id == selectedID } }
@@ -45,53 +58,58 @@ import Combine
             }
         } catch { self.error = "加载通道失败：\(error.localizedDescription)" }
         runtime.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
-        refreshNode()
-        if !previewMode { timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshNode() } } }
+        if !previewMode {
+            monitor = RecoveryMonitor()
+            monitor?.start(self)
+        }
     }
-    func refreshNode() {
-        if let info = try? EngineConfiguration.sourceInfo() {
-            nodeReady = RuntimeIO.portOpen(info.1); node = nodeReady ? info.0 : "节点未运行"
-        } else { nodeReady = false; node = "未读取到节点" }
+    func isOn(_ id: String) -> Bool {
+        recovery.phase == .confirmed && recovery.desiredIDs.contains(id) && runtime.active.contains { $0.id == id }
     }
-    func isOn(_ id: String) -> Bool { runtime.active.contains { $0.id == id } }
     func state(_ id: String) -> String {
-        if pending.contains(id) { return isOn(id) ? "应用中…" : "正在开启…" }
-        if isOn(id) { return "已开启" }
-        if failedIDs.contains(id) { return "开启失败" }
-        return "已关闭"
+        if pending.contains(id) { return "应用中…" }
+        return recovery.desiredIDs.contains(id) ? recovery.phase.rawValue : "已关闭"
     }
-    private func packages(_ state: ChannelCatalog, ids: Set<String>) -> [ChannelPackage] { state.channels.filter { ids.contains($0.id) }.map(\.local).sorted { $0.id < $1.id } }
+    func packages(_ state: ChannelCatalog, ids: Set<String>) -> [ChannelPackage] { state.channels.filter { ids.contains($0.id) }.map(\.local).sorted { $0.id < $1.id } }
     func toggle(_ id: String, to enabled: Bool) {
-        guard !previewMode, !busy, storageReady else { return }
-        var proposed = catalog
-        guard let index = proposed.channels.firstIndex(where: { $0.id == id }) else { return }
-        proposed.channels[index].enabledPreference = enabled
-        var ids = Set(runtime.active.map(\.id)); if enabled { ids.insert(id) } else { ids.remove(id) }
-        pending = [id]; failedIDs.remove(id)
-        Task { let ok = await commit(proposed, activeIDs: ids); if !ok && !isOn(id) { failedIDs.insert(id) } }
+        guard !previewMode, !quitting, storageReady, catalog.channels.contains(where: { $0.id == id }) else { return }
+        var ids = recovery.desiredIDs
+        if enabled { ids.insert(id) } else { ids.remove(id) }
+        changeSelection(ids)
     }
-    @discardableResult private func commit(_ proposed: ChannelCatalog, activeIDs: Set<String>? = nil) async -> Bool {
-        guard !busy, storageReady else { return false }
+    @discardableResult private func commit(_ proposed: ChannelCatalog) async -> Bool {
+        guard !busy, storageReady, !quitting, proposed.revision == catalog.revision else { return false }
         applying = true; error = nil; notice = nil
         let previous = runtime.active
-        let ids = activeIDs ?? Set(previous.map(\.id))
+        let ids = recovery.desiredIDs.intersection(proposed.channels.map(\.id))
         let next = packages(proposed, ids: ids)
-        if pending.isEmpty { pending = Set(previous.map(\.id)).symmetricDifference(Set(next.map(\.id))).union(next.filter { !previous.contains($0) }.map(\.id)) }
-        defer { applying = false; pending = [] }
+        let token = recovery.generation
+        let live = recovery.phase == .confirmed && next != previous && !next.isEmpty
+        if live { pending = Set(next.filter { !previous.contains($0) }.map(\.id)) }
+        defer { applying = false; pending = []; observe() }
         do {
-            if next != previous { try await runtime.apply(next) }
+            if live, let target = runtime.target {
+                try await runtime.apply(next, target: target) { self.valid(token, target) }
+            }
+            guard !quitting, token == recovery.generation else { throw EnvironmentChanged() }
             var saving = proposed; saving.revision = UUID()
             do { try store.save(saving) }
             catch {
-                do { if runtime.active != previous { try await runtime.apply(previous) } }
-                catch { await runtime.quit() }
-                throw UnderpassError.message("保存失败，已回退本次操作：\(error.localizedDescription)")
+                if live, runtime.active != previous, let target = runtime.target {
+                    do { try await runtime.apply(previous, target: target) { self.valid(token, target) } }
+                    catch { pauseRecovery("保存失败，旧规则回退未确认。请重试。") }
+                }
+                throw UnderpassError.message("保存失败，已回退本次操作。\(error.localizedDescription)")
             }
             catalog = saving
             if !catalog.channels.contains(where: { $0.id == selectedID }) { selectedID = catalog.channels.first?.id ?? "" }
-            failedIDs = failedIDs.intersection(Set(catalog.channels.map(\.id)))
+            if ids != recovery.desiredIDs { changeSelection(ids) }
             return true
-        } catch { self.error = error.localizedDescription; return false }
+        } catch {
+            if error is RuleRollbackError { pauseRecovery(error.localizedDescription) }
+            self.error = error is EnvironmentChanged ? "会话已变化，请重新操作。" : error.localizedDescription
+            return false
+        }
     }
     func importFiles(_ urls: [URL]) {
         guard !busy, storageReady else { return }
@@ -122,8 +140,15 @@ import Combine
         do { error = nil; importPreview = try ChannelMerger.preview(defaults, catalog: catalog) } catch { self.error = error.localizedDescription }
     }
     func remove(_ id: String) {
-        var proposed = catalog; proposed.remove(id)
-        Task { if await commit(proposed) { notice = "已移除安装副本，源文件保留。可撤销移除。" } }
+        guard !applying, !quitting, storageReady else { return }
+        var proposed = catalog; proposed.remove(id); proposed.revision = UUID()
+        do {
+            try store.save(proposed)
+            catalog = proposed
+            if selectedID == id { selectedID = catalog.channels.first?.id ?? "" }
+            changeSelection(recovery.desiredIDs.subtracting([id]))
+            notice = "已移除安装副本，源文件保留。可撤销移除。"
+        } catch { self.error = error.localizedDescription }
     }
     func undoRemoval() {
         var proposed = catalog; proposed.undoRemoval()
@@ -157,7 +182,7 @@ import Combine
     }
     func verify(_ item: InstalledChannel) {
         guard isOn(item.id), testingID == nil, let plan = runtime.plan else { return }
-        let sessionID = plan.id, package = item.local
+        let sessionID = plan.id, package = item.local, generation = recovery.generation
         testingID = item.id; testResults[item.id] = "正在通过专用通道测试 HTTPS…"
         Task {
             let result = await Task.detached { () -> String in
@@ -169,7 +194,7 @@ import Combine
                 }.joined(separator: "；") + "。媒体播放仍需实际验证。"
             }.value
             testingID = nil
-            guard runtime.plan?.id == sessionID, isOn(item.id), catalog.channels.contains(where: { $0.local == package }) else { testResults[item.id] = "配置或会话已变化，测试结果已作废。"; return }
+            guard recovery.generation == generation, runtime.plan?.id == sessionID, isOn(item.id), catalog.channels.contains(where: { $0.local == package }) else { testResults[item.id] = "配置或会话已变化，测试结果已作废。"; return }
             testResults[item.id] = result
         }
     }
@@ -182,22 +207,33 @@ import Combine
         try? RuntimeIO.fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]); NSWorkspace.shared.open(dir)
     }
     func recover() {
-        guard !previewMode else { return }
+        guard !previewMode, monitor?.interactive == true else { return }
         guard !busy, !runtime.hasSession else { error = "当前助手仍在运行，请先关闭通道并等待。"; return }
         let base = runtime.sessionsBase
         guard let dirs = try? RuntimeIO.fm.contentsOfDirectory(at: base, includingPropertiesForKeys: [.creationDateKey]) else { notice = "没有暗渡的残留会话。"; return }
         let candidates = dirs.filter { url in
-            guard let s = try? RuntimeIO.object(url.appendingPathComponent("status.json")), s["state"] as? String != "stopped", RuntimeIO.fm.fileExists(atPath: url.appendingPathComponent("original-proxy.json").path) else { return false }
-            return true
+            if runtime.cleanupUnconfirmed && url.lastPathComponent != runtime.plan?.id.uuidString { return false }
+            let s = try? RuntimeIO.object(url.appendingPathComponent("status.json"))
+            return s?["state"] as? String != "stopped" && s?["clean"] as? Bool != true &&
+                (try? RuntimeIO.object(url.appendingPathComponent("original-proxy.json"))) != nil
         }
-        guard let dir = candidates.sorted(by: { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) < ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }).last else { notice = "没有需要恢复的暗渡会话。"; return }
+        guard let dir = candidates.sorted(by: { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) < ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }).last else {
+            if runtime.cleanupUnconfirmed { error = "找不到本次会话的有效快照，请手动检查系统代理设置。" }
+            else { notice = "没有需要恢复的暗渡会话。" }
+            return
+        }
         applying = true
         Task {
             defer { applying = false }
+            guard !quitting, monitor?.interactive == true else { return }
             let command = RuntimeIO.shellQuote(runtime.binaries.appendingPathComponent("underpass-helper").path) + " --recover " + RuntimeIO.shellQuote(dir.path)
             let script = "do shell script " + RuntimeIO.appleScriptString(command) + " with administrator privileges"
             let result = try? await Task.detached { try RuntimeIO.run(URL(fileURLWithPath: "/usr/bin/osascript"), ["-e", script]) }.value
-            if result?.0 == 0 { notice = "已按原快照恢复仍由暗渡持有的代理设置。" } else { error = "恢复未完成，请检查授权与本地会话日志。" }
+            if result?.0 == 0 {
+                runtime.resetFailure(afterRepair: true); error = nil
+                if recovery.phase == .paused { recovery.pause("原代理已恢复，可以手动重试。") }
+                else { notice = "已按原快照恢复仍由暗渡持有的代理设置。" }
+            } else { error = "恢复未完成，请检查授权与本地会话日志。" }
         }
     }
 }
